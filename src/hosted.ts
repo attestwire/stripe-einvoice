@@ -93,6 +93,7 @@ export async function requestFacturXPdf(input: InvoiceInput, options: HostedPdfO
   const response = await doFetch(`${origin}/v1/generate?format=pdf`, {
     method: "POST",
     headers: {
+      "x-attestwire-integration": "stripe",
       authorization: `Bearer ${options.apiKey}`,
       "content-type": "application/json",
     },

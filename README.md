@@ -1,5 +1,9 @@
 # @attestwire/stripe-einvoice
 
+[Run the free examples](https://attestwire.com/start?via=stripe) · [Get a managed API key](https://attestwire.com/pricing?via=stripe#keyform) · [Compare validator results](https://attestwire.com/validator-benchmark?via=stripe)
+
+Local validation runs offline. This release uses the 1.5 engine. Recheck saved fixtures before deploying, since stricter rules may change previous verdicts.
+
 Turn a finalized Stripe invoice into a compliant EN 16931 e-invoice —
 **XRechnung UBL** or **Factur-X / ZUGFeRD CII XML** — entirely with the local,
 zero-dependency [`@attestwire/en16931`](https://www.npmjs.com/package/@attestwire/en16931)
