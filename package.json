@@ -1,7 +1,7 @@
 {
   "name": "@attestwire/stripe-einvoice",
-  "version": "0.2.0",
-  "description": "Turn a finalized Stripe invoice into a compliant EN 16931 e-invoice — XRechnung UBL or Factur-X/ZUGFeRD CII XML — mapped, generated and validated locally, with an optional call to the hosted Attestwire API for the Factur-X PDF.",
+  "version": "0.2.1",
+  "description": "Create and check invoice XML from a finalized Stripe invoice. Catch missing details before sending. Local XRechnung and Factur-X XML checks are free. Optional PDF generation sends data to Attestwire.",
   "type": "module",
   "license": "MIT",
   "author": "Attestwire",

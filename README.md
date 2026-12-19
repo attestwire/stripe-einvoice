@@ -1,20 +1,12 @@
 # @attestwire/stripe-einvoice
 
-[Run the free examples](https://attestwire.com/start?via=stripe) · [Get a managed API key](https://attestwire.com/pricing?via=stripe#keyform) · [Compare validator results](https://attestwire.com/validator-benchmark?via=stripe)
+**Turn a finalized Stripe invoice into the XML your customer requested.** Find missing billing details and check the totals before you send the file. If a blocking rule fails, use the suggested fix and check the export again.
 
-Local validation runs offline. This release uses the 1.5 engine. Recheck saved fixtures before deploying, since stricter rules may change previous verdicts.
+The package creates XRechnung XML or the XML inside a Factur-X or ZUGFeRD invoice. It checks the data on your server for free. No Attestwire key is required. Fetching invoices from Stripe still contacts Stripe. The [optional PDF service](#optional-the-hosted-pdf) sends invoice data to Attestwire.
 
-Turn a finalized Stripe invoice into a compliant EN 16931 e-invoice —
-**XRechnung UBL** or **Factur-X / ZUGFeRD CII XML** — entirely with the local,
-zero-dependency [`@attestwire/en16931`](https://www.npmjs.com/package/@attestwire/en16931)
-engine. No account, no per-invoice cost, no network call, unless you opt into
-the hosted API's PDF.
+Confirm the buyer’s requirements and supply any missing seller, payment or buyer details from trusted records. A successful check cannot guarantee acceptance. Recheck your examples after updating the engine because the rules can change.
 
-Stripe's own invoicing does not generate a compliant e-invoice by itself: it
-has your account name and country, not the address, VAT number, contact
-details and payment instructions an XRechnung or Factur-X invoice must carry,
-and its "Finalize" event is a payment document, not a tax document in the
-EN 16931 sense. This package is the missing mapping layer.
+[Try free examples](https://attestwire.com/start?via=stripe) · [Compare validator results](https://attestwire.com/validator-benchmark?via=stripe)
 
 ## Install
 
@@ -52,7 +44,7 @@ export async function exportInvoice(invoiceId: string) {
 
   // Validates first (validateInput), then generates. Throws with every rule,
   // business term and fix if the invoice does not satisfy the profile.
-  const { xml, profile, notes } = stripeInvoiceToXml(
+  const { input, xml, profile, notes } = stripeInvoiceToXml(
     { ...invoice, lines: { data: lines, has_more: false } },
     {
       seller: {
@@ -199,14 +191,17 @@ find.
 
 ## Optional: the hosted PDF
 
-Everything above works with no account. `requestFacturXPdf` is the one thing
-in this package that makes a network call, and only when you call it:
+If your customer needs a readable PDF with the invoice XML inside, use `requestFacturXPdf`. It sends mapped invoice data to Attestwire. Use it only with permission. Each successful request uses one document.
+
+Keep the `input` returned by `stripeInvoiceToXml` in the quickstart. Run the PDF step in the same function after you review the mapped details.
+
+[Get a free API key](https://attestwire.com/pricing?via=stripe#keyform) for a watermarked preview. Set `ATTESTWIRE_API_KEY` on your server. Use the preview to check the layout before sending. Solo removes the watermark for €9 a month plus applicable tax and includes 1,000 documents per month. It renews monthly until cancelled. You can keep generating XML locally for free.
 
 ```ts
 import { requestFacturXPdf } from "@attestwire/stripe-einvoice";
 import { validateInput } from "@attestwire/en16931";
-import { writeFileSync } from "node:fs";
 
+// Inside exportInvoice, after mapping the Stripe invoice
 const facturxInput = { ...input, profile: "facturx-en16931" as const };
 if (validateInput(facturxInput).valid) {
   const pdf = await requestFacturXPdf(facturxInput, { apiKey: process.env.ATTESTWIRE_API_KEY! });
@@ -214,20 +209,7 @@ if (validateInput(facturxInput).valid) {
 }
 ```
 
-It posts your `InvoiceInput` as JSON to `POST https://api.attestwire.com/v1/generate?format=pdf`
-with `Authorization: Bearer <apiKey>`, and resolves to the PDF's raw bytes: an
-A4 invoice drawn from your JSON, written as PDF/A-3B, with the CII embedded as
-`factur-x.xml` — a **Factur-X / ZUGFeRD PDF (EN 16931 profile)**. It is a paid
-plan feature; a free-plan key gets a `HostedApiError` with `status === 402`,
-`code === "plan_required"` and `upgradeUrl` pointing at the pricing page,
-before anything is charged. See
-[api.attestwire.com/docs](https://api.attestwire.com/docs#facturx-pdf) for the
-full contract, rate limits and error codes. Get a free API key at
-`POST /v1/keys` (no card required for the free plan).
-
-`requestFacturXPdf` only ever accepts `profile: "facturx-en16931"` — the only
-profile a Factur-X PDF can carry — and refuses locally, without a network
-call, for any other profile.
+The helper accepts `profile: "facturx-en16931"` and returns the PDF bytes. The PDF includes the CII XML as `factur-x.xml`. Review the result before sending. See the [PDF request limits and error codes](https://api.attestwire.com/docs#facturx-pdf).
 
 ## API
 
@@ -255,10 +237,7 @@ helper.
 
 **Not in scope:**
 
-- **Building the Factur-X PDF/A-3 container yourself, offline.** This package
-  (like the underlying engine) reads Factur-X PDFs but does not write one
-  locally — only the hosted API does, as a paid feature. If you need a fully
-  offline PDF pipeline, embed the CII XML with a PDF/A-3 library of your own.
+- **Creating a PDF offline.** To keep the invoice local, embed the generated CII XML with your own PDF/A-3 software.
 - **Transmission.** Nothing is sent to a buyer, a Peppol access point or
   Chorus Pro. This package produces the document; delivery is yours.
 - **More than one tax jurisdiction per line**, or two taxes on one line — an
