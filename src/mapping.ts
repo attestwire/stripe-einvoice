@@ -40,11 +40,9 @@
  *    EN 16931 figure, which is the one a tax authority recomputes.
  * 5. A Stripe credit note (a separate object from an invoice) maps through the
  *    same line logic, with `invoiceTypeCode: "381"` and amounts stated
- *    positively, per the engine's own convention (see `types.ts`). This
- *    assumes a credit note line carries the same `taxes` shape as an invoice
- *    line — true for every credit note this package has been tested against,
- *    but worth checking against your own Stripe API version if line items
- *    look different.
+ *    positively. The buyer snapshot comes from the original invoice.
+ * 6. Use the Stripe issue date in the billing time zone, UTC by default.
+ *    A negative invoice adjustment uses a negative quantity and positive price.
  *
  * Out of scope: invoices in more than one tax jurisdiction per line, and
  * writing the Factur-X PDF (this library reads Factur-X PDFs but does not
@@ -102,10 +100,15 @@ export interface StripeInvoiceLine {
   pricing?: { unit_amount_decimal?: StripeDecimal | null } | null;
   discount_amounts?: { amount: number }[] | null;
   taxes?: StripeLineTax[] | null;
+  tax_rates?: StripeTaxRate[] | null;
   period?: { start: number; end: number } | null;
 }
 
+type StripeCustomerRef = string | { id: string } | null;
+
 export interface StripeInvoice {
+  customer?: StripeCustomerRef;
+  effective_at?: number | null;
   id: string;
   number: string | null;
   created: number;
@@ -139,8 +142,10 @@ export type StripeCreditNoteLine = StripeInvoiceLine;
 export interface StripeCreditNote {
   id: string;
   number: string | null;
-  /** The invoice this credit note is against. Only its id — pass `precedingInvoice` in the options for BT-25/BT-26. */
-  invoice?: string | null;
+  /** Expand invoice to read the buyer as billed. Otherwise supply options.originalInvoice. */
+  invoice?: string | StripeInvoice | null;
+  customer?: StripeCustomerRef;
+  status?: string;
   created: number;
   effective_at?: number | null;
   currency: string;
@@ -158,6 +163,8 @@ export interface StripeCreditNote {
 // --- options and result ------------------------------------------------------
 
 export interface StripeMappingOptions {
+  /** Billing calendar for all timestamps. Use an IANA zone such as Europe/Paris. Default UTC. */
+  timeZone?: string;
   /** You, as the invoice must name you: legal name, VAT ID, address. */
   seller: Party;
   /** BG-16. XRechnung requires it (BR-DE-1); e.g. `{ meansCode: "58", iban }`. */
@@ -170,11 +177,7 @@ export interface StripeMappingOptions {
    * Stripe invoice. XRechnung requires it (BR-DE-15).
    */
   buyerReference?: string;
-  /**
-   * Tax rates by ID, for when the invoice was retrieved without expanding
-   * `lines.data.taxes.tax_rate_details.tax_rate`. Stripe states a line's tax
-   * amount but not its percentage; the rate object does.
-   */
+  /** Tax rates by ID. Stripe can send a rate ID without the percentage. */
   taxRates?: Record<string, StripeTaxRate>;
   /** BT-120 per category. Category E has no default, so an exempt line needs one (BR-E-10). */
   vatExemptionReasons?: Partial<Record<VatCategory, string>>;
@@ -183,6 +186,8 @@ export interface StripeMappingOptions {
 }
 
 export interface StripeCreditNoteMappingOptions extends StripeMappingOptions {
+  /** The finalized invoice named by note.invoice, if that field is only an ID. */
+  originalInvoice?: StripeInvoice;
   /**
    * BG-3. The invoice this credit note corrects. Not required by EN 16931 for
    * a credit note, but its absence is worth flagging
@@ -206,7 +211,27 @@ export class StripeMappingError extends Error {
 
 // --- helpers -----------------------------------------------------------------
 
-const isoDate = (unixSeconds: number) => new Date(unixSeconds * 1000).toISOString().slice(0, 10);
+function billingCalendar(timeZone = "UTC") {
+  let formatter: Intl.DateTimeFormat;
+  try {
+    formatter = new Intl.DateTimeFormat("en-US", {
+      timeZone, year: "numeric", month: "2-digit", day: "2-digit",
+    });
+  } catch {
+    throw new StripeMappingError('Unknown billing time zone. Set options.timeZone to your Stripe billing zone, such as "Europe/Paris", then retry.');
+  }
+  return (seconds: number) => {
+    if (!Number.isFinite(seconds) || Math.abs(seconds) > 8.64e12) {
+      throw new StripeMappingError("Invalid Stripe date. Supply the original Unix timestamp in seconds and retry.");
+    }
+    const parts = Object.fromEntries(formatter.formatToParts(seconds * 1000).map(p => [p.type, p.value]));
+    return [parts.year, parts.month, parts.day].join("-");
+  };
+}
+
+type Calendar = ReturnType<typeof billingCalendar>;
+const issueDate = (invoice: StripeInvoice, date: Calendar) =>
+  date(invoice.effective_at ?? invoice.status_transitions?.finalized_at ?? invoice.created);
 const round8 = (n: number) => Math.round(n * 1e8) / 1e8;
 const text = (s: string | null | undefined) => (typeof s === "string" ? s.trim() : "");
 
@@ -281,7 +306,7 @@ function priced(
     // Out of range or not finite: fall through to the exact form, and let
     // validateInput report the amount if it is still a problem.
   }
-  return { unitPrice: target, baseQuantity: quantity };
+  return { unitPrice: Math.abs(target), baseQuantity: Math.abs(quantity) };
 }
 
 function address(a: StripeAddress | null | undefined): PostalAddress {
@@ -369,12 +394,11 @@ function lineTax(
   if (category !== "S") return { tax, category, rate: 0 };
 
   const ref = tax.tax_rate_details?.tax_rate;
-  const rateObject = typeof ref === "string" ? taxRates?.[ref] : ref;
-  if (!rateObject) {
+  const rateObject = typeof ref === "string" ? line.tax_rates?.find(r => r.id === ref) ?? taxRates?.[ref] : ref;
+  if (!rateObject || (typeof ref === "string" && rateObject.id !== ref) || !Number.isFinite(rateObject.percentage)) {
     throw new StripeMappingError(
       `Line ${n} (${line.id}) is taxed at rate ${String(ref)}, but its percentage is not on the invoice. ` +
-        'Retrieve the invoice with expand: ["lines.data.taxes.tax_rate_details.tax_rate"], or pass ' +
-        "the rates as options.taxRates.",
+        "Use stripe.taxRates.retrieve(id) and pass the result in options.taxRates keyed by rate ID.",
     );
   }
   return { tax, category, rate: rateObject.percentage };
@@ -385,9 +409,17 @@ function mapLine(
   n: number,
   opts: Pick<StripeMappingOptions, "taxRates" | "unitCode">,
   money: Money,
+  isoDate: Calendar,
 ): InvoiceLine {
   const { tax, category, rate } = lineTax(line, n, opts.taxRates);
-  const quantity = Number(String(line.quantity_decimal ?? line.quantity ?? 1));
+  const units = Number(String(line.quantity_decimal ?? line.quantity ?? 1));
+  const signedAmount = tax.tax_behavior === "inclusive" ? tax.taxable_amount : line.amount;
+  if (!Number.isFinite(units) || units < 0 || (units === 0 && signedAmount !== 0)) {
+    throw new StripeMappingError(`Line ${n} has an invalid quantity. Check the original Stripe quantity and amount before retrying.`);
+  }
+  // BR-27 requires a nonnegative unit price. Stripe gives a positive quantity
+  // for unused subscription time and carries the sign on the line amount.
+  const quantity = signedAmount != null && signedAmount < 0 ? -units : units;
   const discountCents = (line.discount_amounts ?? []).reduce((sum, d) => sum + d.amount, 0);
 
   const base: InvoiceLine = {
@@ -432,7 +464,7 @@ function mapLine(
     ? [{ amount: money.amount(discountCents), reason: "Discount", reasonCode: "95" }]
     : undefined;
   const unitMinor =
-    line.pricing?.unit_amount_decimal != null ? Number(String(line.pricing.unit_amount_decimal)) : null;
+    line.pricing?.unit_amount_decimal != null ? Math.abs(Number(String(line.pricing.unit_amount_decimal))) : null;
 
   // line.amount is before discounts; the discount is the allowance above.
   return { ...base, ...priced(base, quantity, line.amount, unitMinor, money, allowances), allowances };
@@ -454,14 +486,21 @@ export function stripeInvoiceToInput(invoice: StripeInvoice, opts: StripeMapping
     );
   }
 
+  const isoDate = billingCalendar(opts.timeZone);
   const buyer = buyerFrom(invoice);
   const money = moneyFor(invoice.currency);
-  const lines = invoice.lines.data.map((line, i) => mapLine(line, i + 1, opts, money));
+  const lines = invoice.lines.data.map((line, i) => mapLine(line, i + 1, opts, money, isoDate));
 
   // BT-113: everything already settled, however it was settled (card, the
   // customer's credit balance, a pre-payment credit note). Stripe's
   // amount_remaining is what is still owed after all of them.
   const settled = invoice.total - invoice.amount_remaining;
+  if (invoice.total < 0 && invoice.amount_remaining === 0) {
+    throw new StripeMappingError(
+      "The invoice has a net credit. Check the customer balance in Stripe before exporting. " +
+      "If Stripe issued a separate credit note, use stripeCreditNoteToInput with that note.",
+    );
+  }
   if (settled < 0) {
     throw new StripeMappingError(
       `Stripe invoice ${invoice.number} asks for ${money.format(money.amount(invoice.amount_remaining))} but totals ` +
@@ -473,8 +512,8 @@ export function stripeInvoiceToInput(invoice: StripeInvoice, opts: StripeMapping
   const input: InvoiceInput = {
     profile: opts.profile ?? "xrechnung-ubl",
     invoiceNumber: invoice.number,
-    issueDate: isoDate(invoice.status_transitions?.finalized_at ?? invoice.created),
-    dueDate: invoice.due_date ? isoDate(invoice.due_date) : undefined,
+    issueDate: issueDate(invoice, isoDate),
+    dueDate: invoice.due_date != null ? isoDate(invoice.due_date) : undefined,
     currency: invoice.currency.toUpperCase(),
     note: text(invoice.description) || undefined,
     buyerReference: opts.buyerReference ?? (text(invoice.metadata?.buyer_reference) || undefined),
@@ -537,9 +576,34 @@ export function stripeCreditNoteToInput(
     );
   }
 
-  const buyer = buyerFrom(note);
+  if (note.status && note.status !== "issued") {
+    throw new StripeMappingError(`This credit note has status "${note.status}". Retrieve an issued Stripe credit note and retry.`);
+  }
+  const isoDate = billingCalendar(opts.timeZone);
+  const original = typeof note.invoice === "string" ? opts.originalInvoice : note.invoice ?? opts.originalInvoice;
+  let preceding = opts.precedingInvoice;
+  if (original) {
+    const id = typeof note.invoice === "string" ? note.invoice : note.invoice?.id;
+    const customerId = (c: StripeCustomerRef | undefined) => typeof c === "string" ? c : c?.id;
+    const customer = customerId(note.customer);
+    if (!id || original.id !== id || !original.number?.trim() ||
+        (opts.originalInvoice && opts.originalInvoice.id !== id) ||
+        original.currency?.toUpperCase() !== note.currency.toUpperCase() ||
+        (customer && customerId(original.customer) !== customer)) {
+      throw new StripeMappingError("The original invoice is missing its number or does not match this credit note. Retrieve the credit note again with expand: ['invoice'] and check the buyer and currency.");
+    }
+    const date = issueDate(original, isoDate);
+    if (preceding && (preceding.invoiceNumber !== original.number || (preceding.issueDate && preceding.issueDate !== date))) {
+      throw new StripeMappingError("The precedingInvoice reference differs from the Stripe invoice. Check the number and timeZone or omit precedingInvoice to use the original invoice details.");
+    }
+    preceding = { invoiceNumber: original.number, issueDate: date };
+  } else if (!text(note.customer_name)) {
+    throw new StripeMappingError("The credit note needs the buyer from the original invoice. Retrieve it with stripe.creditNotes.retrieve(id, { expand: ['invoice'] }) or pass the matching invoice as options.originalInvoice.");
+  }
+  // Older integrations can still supply their own snapshot on the credit note.
+  const buyer = buyerFrom(original ?? note);
   const money = moneyFor(note.currency);
-  const lines = note.lines.data.map((line, i) => mapLine(line, i + 1, opts, money));
+  const lines = note.lines.data.map((line, i) => mapLine(line, i + 1, opts, money, isoDate));
 
   const input: InvoiceInput = {
     profile: opts.profile ?? "xrechnung-ubl",
@@ -548,8 +612,8 @@ export function stripeCreditNoteToInput(
     issueDate: isoDate(note.effective_at ?? note.created),
     currency: note.currency.toUpperCase(),
     note: text(note.memo) || undefined,
-    buyerReference: opts.buyerReference ?? (text(note.metadata?.buyer_reference) || undefined),
-    precedingInvoices: opts.precedingInvoice ? [opts.precedingInvoice] : undefined,
+    buyerReference: opts.buyerReference ?? (text(note.metadata?.buyer_reference) || text(original?.metadata?.buyer_reference) || undefined),
+    precedingInvoices: preceding ? [preceding] : undefined,
     seller: opts.seller,
     buyer,
     lines,

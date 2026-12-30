@@ -1,6 +1,6 @@
 # @attestwire/stripe-einvoice
 
-**Turn a finalized Stripe invoice into the XML your customer requested.** Find missing billing details and check the totals before you send the file. If a blocking rule fails, use the suggested fix and check the export again.
+**Turn a Stripe invoice or credit note into the XML your customer requested.** Check the buyer, dates and totals before you send the file. If a blocking rule fails, use the suggested fix and check the export again.
 
 The package creates XRechnung XML or the XML inside a Factur-X or ZUGFeRD invoice. It checks the data on your server for free. No Attestwire key is required. Fetching invoices from Stripe still contacts Stripe. The [optional PDF service](#optional-the-hosted-pdf) sends invoice data to Attestwire.
 
@@ -11,14 +11,16 @@ Confirm the buyer’s requirements and supply any missing seller, payment or buy
 ## Install
 
 ```bash
-npm install @attestwire/stripe-einvoice
+npm install @attestwire/stripe-einvoice stripe @attestwire/en16931
 ```
 
-Node 18+. If you also want typed access to the real Stripe SDK objects (rather
-than raw webhook JSON), install `stripe` yourself — this package accepts both
-and depends on neither.
+Use Node.js 20 or later for these examples. They use the Stripe SDK on your server. Set `STRIPE_SECRET_KEY` there and start with a test key. If you already have the Stripe data as JSON, the adapter also works without the Stripe SDK.
 
-## Quickstart
+## Export an invoice
+
+Replace the example seller and payment details. Set `timeZone` to the zone used on your Stripe invoices. For example, a timestamp of 22:30 UTC on 31 March 2026 is already 1 April in Paris. If you omit the option, the adapter uses UTC.
+
+Run `exportInvoice` with a finalized Stripe invoice ID. Review any warnings and compare the XML with the original before sending. The code saves the XML on your server using the Stripe invoice ID as the filename.
 
 ```ts
 import { writeFileSync } from "node:fs";
@@ -27,26 +29,28 @@ import { stripeInvoiceToXml } from "@attestwire/stripe-einvoice";
 
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY!);
 
+async function ratesFor(lines: Array<Stripe.InvoiceLineItem | Stripe.CreditNoteLineItem>) {
+  const ids = new Set(lines.flatMap(line => (line.taxes ?? [])
+    .map(t => t.tax_rate_details?.tax_rate)
+    .filter((id): id is string => typeof id === "string")));
+  return Object.fromEntries(await Promise.all([...ids].map(async id => [id, await stripe.taxRates.retrieve(id)])));
+}
+
 export async function exportInvoice(invoiceId: string) {
   const invoice = await stripe.invoices.retrieve(invoiceId);
 
-  // The invoice embeds its first 10 lines. Fetch them all.
+  // Fetch every page so the export includes every line.
   const lines = [];
   for await (const line of stripe.invoices.listLineItems(invoiceId, { limit: 100 })) lines.push(line);
 
-  // Stripe states each line's tax amount, but the percentage lives on the tax rate.
-  const rateIds = new Set(
-    lines.flatMap((l) => (l.taxes ?? []).map((t) => t.tax_rate_details?.tax_rate)).filter((r) => typeof r === "string"),
-  );
-  const taxRates = Object.fromEntries(
-    await Promise.all([...rateIds].map(async (id) => [id, await stripe.taxRates.retrieve(id)])),
-  );
+  const taxRates = await ratesFor(lines);
 
   // Validates first (validateInput), then generates. Throws with every rule,
   // business term and fix if the invoice does not satisfy the profile.
-  const { input, xml, profile, notes } = stripeInvoiceToXml(
+  const { input, xml, notes } = stripeInvoiceToXml(
     { ...invoice, lines: { data: lines, has_more: false } },
     {
+      timeZone: "Europe/Paris",
       seller: {
         name: "Your Company GmbH",
         vatId: "DE123456789",
@@ -57,13 +61,14 @@ export async function exportInvoice(invoiceId: string) {
       payment: { meansCode: "58", iban: "DE02120300000000202051" }, // SEPA credit transfer
       // BT-10, required by XRechnung: the buyer's Leitweg-ID (public sector) or
       // the reference they gave you. Or set metadata.buyer_reference in Stripe.
-      buyerReference: invoice.metadata?.buyer_reference ?? "your-customer-reference",
+      buyerReference: invoice.metadata?.buyer_reference,
       taxRates,
     },
   );
 
   for (const note of notes) console.warn(note);
-  writeFileSync(`${invoice.number}.xml`, xml);
+  writeFileSync(`${invoice.id}.xml`, xml);
+  return input;
 }
 ```
 
@@ -76,8 +81,7 @@ app.post("/webhooks/stripe", async (req, res) => {
   const event = stripe.webhooks.constructEvent(req.rawBody, req.headers["stripe-signature"], endpointSecret);
   if (event.type !== "invoice.finalized") return res.sendStatus(200);
 
-  // event.data.object.lines embeds only the first 10 lines — expand as above
-  // if your invoices can have more, then rebuild the event's invoice object.
+  // Use exportInvoice(event.data.object.id) above if lines or tax rates are missing.
   const { xml, profile } = invoiceFinalizedEventToXml(event, options);
   // ... store xml, attach to the invoice record, send to the buyer, etc.
   res.sendStatus(200);
@@ -107,19 +111,23 @@ Pass these as `options` to every function in this package:
 | The buyer reference | `buyerReference` | XRechnung requires BT-10 (BR-DE-15). For a German public-sector buyer this is their Leitweg-ID. Falls back to `metadata.buyer_reference` on the Stripe object. |
 | Peppol participant IDs | `seller.electronicAddress` / `buyer.electronicAddress` | `{ schemeId, value }` — e.g. a German seller's Leitweg-ID scheme `"9930"`, or scheme `"EM"` with an email address (what this package defaults the buyer to, from `customer_email`). |
 | VAT exemption reason text | `vatExemptionReasons` | BT-120. Category `E` (exempt) has no standard wording and needs one per BR-E-10; `AE`/`K`/`G`/`O` get sensible defaults from the engine. |
-| Tax rate percentages | `taxRates` | Stripe states a line's tax **amount**, not its percentage — that's on the `TaxRate` object. Retrieve the invoice with `expand: ["lines.data.taxes.tax_rate_details.tax_rate"]`, or pass the rates you already have. |
+| Tax rate percentages | `taxRates` | Stripe states a line's tax **amount**, not its percentage — that's on the `TaxRate` object. Use `ratesFor` above or pass the rates you already have, keyed by Stripe rate ID. |
 
 Nothing is invented on your behalf: a missing customer name or address goes
 through as an empty string, and `validateInput` (or the throw from
 `stripeInvoiceToXml`) reports the exact rule — BR-07, BR-11, BR-DE-8, and so
 on — rather than silently passing with a placeholder.
 
+## Subscription changes
+
+When a customer switches plans, Stripe may subtract unused time from the new charge. The adapter uses a negative quantity and a positive unit price for that credit. For example, a €100 charge and a €30 credit give a €70 subtotal before tax. Check the subtotal and amount due against Stripe. If they differ, review the returned `notes` before sending. If the whole invoice is a credit and nothing is due, the adapter stops so you can check the customer balance in Stripe.
+
 ## How it maps
 
 | EN 16931 | From Stripe |
 |---|---|
 | BT-1 invoice number | `number` (a draft has none, so drafts are refused) |
-| BT-2 issue date | `status_transitions.finalized_at`, else `created` |
+| BT-2 issue date | `effective_at` first, then `status_transitions.finalized_at` on invoices, then `created` |
 | BT-9 due date | `due_date` |
 | BT-44 / BG-8 buyer | `customer_name`, `customer_address` |
 | BT-48 buyer VAT ID | the `eu_vat` entry in `customer_tax_ids`, else any `*_vat` |
@@ -161,39 +169,36 @@ with the reason when:
 
 ## Credit notes
 
-A Stripe **credit note** is a separate object from an invoice, and
-`stripeCreditNoteToInput` maps it the same way, with `invoiceTypeCode: "381"`
-and every amount stated **positively** — the type code carries the direction,
-per the engine's own convention:
+A Stripe credit note links to the original invoice. Expand that link to use the buyer’s details as billed, even if the customer’s account has since changed. The adapter also copies the invoice number and issue date so the buyer can match the credit.
+
+Add this function to the invoice example above. Pass the issued credit note ID and your seller, payment, buyer reference and time zone options. It retrieves the note, invoice, lines and tax rates from Stripe. The XML stays on your server.
 
 ```ts
-import { stripeCreditNoteToInput } from "@attestwire/stripe-einvoice";
+import { stripeCreditNoteToInput, type StripeMappingOptions } from "@attestwire/stripe-einvoice";
 import { generateXRechnungUBL, validateInput } from "@attestwire/en16931";
 
-const creditNote = await stripe.creditNotes.retrieve(id, { expand: ["lines.data.taxes.tax_rate_details.tax_rate"] });
-const { input, notes } = stripeCreditNoteToInput(creditNote, {
-  ...options,
-  // BG-3. Not required by EN 16931 for a credit note, but its absence is
-  // flagged (ATW-CREDIT-NOTE-NO-PRECEDING-INVOICE, information level) so an
-  // auditor can trace the credit back to what it corrects.
-  precedingInvoice: { invoiceNumber: "ACME-0042", issueDate: "2026-09-10" },
-});
-
-const result = validateInput(input);
-if (result.valid) writeFileSync(`${input.invoiceNumber}.xml`, generateXRechnungUBL(input));
+export async function exportCredit(id: string, options: StripeMappingOptions) {
+  const note = await stripe.creditNotes.retrieve(id, { expand: ["invoice"] });
+  const lines = [];
+  for await (const line of stripe.creditNotes.listLineItems(id, { limit: 100 })) lines.push(line);
+  const { input, notes } = stripeCreditNoteToInput(
+    { ...note, lines: { data: lines } },
+    { ...options, profile: "xrechnung-ubl", taxRates: await ratesFor(lines) },
+  );
+  const result = validateInput(input);
+  if (!result.valid) throw new Error(result.errors.map(e => e.message + " " + e.fix).join("\n"));
+  for (const warning of notes) console.warn(warning);
+  writeFileSync(`${note.id}.xml`, generateXRechnungUBL(input));
+}
 ```
 
-This assumes a Stripe credit note line carries the same `taxes` array shape as
-an invoice line item. That has held for every credit note this package is
-tested against; if your Stripe API version's credit note lines look
-different, `stripeCreditNoteToInput` will say exactly which field it could not
-find.
+If you already have the invoice, pass it as `options.originalInvoice` with the unexpanded credit note. If the reference or buyer differs, retrieve the original invoice again and check the invoice ID, customer and currency. Retry and confirm the XML names the correct buyer and original invoice. A credit note uses document code 381. Keep the credited amounts positive.
 
 ## Optional: the hosted PDF
 
 If your customer needs a readable PDF with the invoice XML inside, use `requestFacturXPdf`. It sends mapped invoice data to Attestwire. Use it only with permission. Each successful request uses one document.
 
-Keep the `input` returned by `stripeInvoiceToXml` in the quickstart. Run the PDF step in the same function after you review the mapped details.
+Use the `input` returned by `exportInvoice` after you review the mapped details.
 
 [Get a free API key](https://attestwire.com/pricing?via=stripe#keyform) for a watermarked preview. Set `ATTESTWIRE_API_KEY` on your server. Use the preview to check the layout before sending. Solo removes the watermark for €9 a month plus applicable tax and includes 1,000 documents per month. It renews monthly until cancelled. You can keep generating XML locally for free.
 
@@ -205,7 +210,7 @@ import { validateInput } from "@attestwire/en16931";
 const facturxInput = { ...input, profile: "facturx-en16931" as const };
 if (validateInput(facturxInput).valid) {
   const pdf = await requestFacturXPdf(facturxInput, { apiKey: process.env.ATTESTWIRE_API_KEY! });
-  writeFileSync(`${facturxInput.invoiceNumber}.pdf`, pdf);
+  writeFileSync(`${invoice.id}.pdf`, pdf);
 }
 ```
 
@@ -228,7 +233,7 @@ All the Stripe-shaped types (`StripeInvoice`, `StripeInvoiceLine`,
 [`src/hosted.ts`](src/hosted.ts) for the full field-by-field reasoning —
 they're written to be read.
 
-## Scope, honestly
+## Scope
 
 **In scope:** mapping a finalized Stripe invoice or credit note to an EN 16931
 `InvoiceInput`; local, free generation and validation of XRechnung UBL and
