@@ -8,6 +8,10 @@ Confirm the buyer’s requirements and supply any missing seller, payment or buy
 
 [Try free examples](https://attestwire.com/start?via=stripe) · [Compare validator results](https://attestwire.com/validator-benchmark?via=stripe)
 
+## What changed in 0.3.1
+
+Version 0.3.1 stops an export if Stripe lists a separate shipping charge or a pretax credit the adapter cannot apply. Earlier versions could leave out shipping or overstate the amount due after a credit. Check affected invoices and credit notes against Stripe before sending. Use a billing tool that includes those amounts. Ordinary line discounts and free shipping still work.
+
 ## Install
 
 ```bash
@@ -137,7 +141,7 @@ When a customer switches plans, Stripe may subtract unused time from the new cha
 | BG-27 line allowance | the line's `discount_amounts` (tax-exclusive lines) |
 | BT-151 / BT-152 VAT category, rate | `taxability_reason` and the tax rate's `percentage` |
 | BG-26 line period | the line's `period` |
-| BT-113 paid amount | `total − amount_remaining`: card payments, customer balance and credits alike |
+| BT-113 paid amount | `total − amount_remaining`: includes payments and customer balance applied after tax |
 
 VAT categories: `standard_rated` and `reduced_rated` become S, `zero_rated`
 becomes Z, `reverse_charge` becomes AE, the `*_exempt` reasons become E, and
@@ -153,6 +157,8 @@ returned as a `note`, not silently dropped.
 `stripeInvoiceToInput` / `stripeCreditNoteToInput` throw `StripeMappingError`
 with the reason when:
 
+- **Stripe lists shipping separately and charges for it.** The XML would omit that charge.
+- **A pretax credit is unsupported or a discount differs from the line discounts.** The XML could show the wrong total. See [what changed in 0.3.1](#what-changed-in-031).
 - **the currency has three decimals** (BHD, JOD, KWD, OMR, TND). EN 16931
   amounts have two, and this package won't round money. Zero-decimal
   currencies such as JPY are read in whole units.

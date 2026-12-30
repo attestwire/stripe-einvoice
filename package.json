@@ -1,6 +1,6 @@
 {
   "name": "@attestwire/stripe-einvoice",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Create and check invoice XML from a finalized Stripe invoice. Catch missing details before sending. Local XRechnung and Factur-X XML checks are free. Optional PDF generation sends data to Attestwire.",
   "type": "module",
   "license": "MIT",
@@ -54,7 +54,7 @@
     "build": "tsc -p tsconfig.json",
     "test": "vitest run",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "prepublishOnly": "node -e \"if(Date.now()<Date.parse('2027-01-03T00:00:00Z') && !(process.env.ATTESTWIRE_APPROVED_RELEASE==='@attestwire/stripe-einvoice@0.3.0' && process.env.ATTESTWIRE_APPROVED_RELEASE===process.env.npm_package_name+'@'+process.env.npm_package_version) && process.env.ATTESTWIRE_SECURITY_FIX!==process.env.npm_package_name+'@'+process.env.npm_package_version){console.error('Routine npm releases paused through January 2 UTC. Security fixes require an exact package and version.');process.exit(1)}\" && npm run build && npm test"
+    "prepublishOnly": "node -e \"if(Date.now()<Date.parse('2027-01-03T00:00:00Z') && !(process.env.ATTESTWIRE_APPROVED_RELEASE==='@attestwire/stripe-einvoice@0.3.1' && process.env.ATTESTWIRE_APPROVED_RELEASE===process.env.npm_package_name+'@'+process.env.npm_package_version) && process.env.ATTESTWIRE_SECURITY_FIX!==process.env.npm_package_name+'@'+process.env.npm_package_version){console.error('Routine npm releases paused through January 2 UTC. Security fixes require an exact package and version.');process.exit(1)}\" && npm run build && npm test"
   },
   "dependencies": {
     "@attestwire/en16931": "^1.5.0"

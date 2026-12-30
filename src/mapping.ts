@@ -91,7 +91,22 @@ export interface StripeLineTax {
   tax_rate_details?: { tax_rate: string | StripeTaxRate } | null;
 }
 
+interface PretaxCredit {
+  amount: number;
+  type: string;
+}
+
+interface ShippingFields {
+  amount_shipping?: number;
+  shipping_cost?: {
+    amount_subtotal?: number;
+    amount_tax?: number;
+    amount_total?: number;
+  } | null;
+}
+
 export interface StripeInvoiceLine {
+  pretax_credit_amounts?: PretaxCredit[] | null;
   id: string;
   description?: string | null;
   amount: number;
@@ -106,7 +121,8 @@ export interface StripeInvoiceLine {
 
 type StripeCustomerRef = string | { id: string } | null;
 
-export interface StripeInvoice {
+export interface StripeInvoice extends ShippingFields {
+  total_pretax_credit_amounts?: PretaxCredit[] | null;
   customer?: StripeCustomerRef;
   effective_at?: number | null;
   id: string;
@@ -139,7 +155,8 @@ export interface StripeInvoice {
 export type StripeCreditNoteLine = StripeInvoiceLine;
 
 /** A Stripe credit note: its own object, not an invoice with a negative amount. */
-export interface StripeCreditNote {
+export interface StripeCreditNote extends ShippingFields {
+  pretax_credit_amounts?: PretaxCredit[] | null;
   id: string;
   number: string | null;
   /** Expand invoice to read the buyer as billed. Otherwise supply options.originalInvoice. */
@@ -470,6 +487,40 @@ function mapLine(
   return { ...base, ...priced(base, quantity, line.amount, unitMinor, money, allowances), allowances };
 }
 
+// Stripe reports discounts twice. A discount is already mapped through
+// discount_amounts. A grant or a new credit type cannot be assumed to be one.
+function checkCredits(credits: PretaxCredit[] | null | undefined, discount: number) {
+  if (!credits?.length) return;
+  if (credits.some(c => c.amount !== 0 && c.type !== "discount") ||
+      credits.reduce((sum, c) => sum + c.amount, 0) !== discount) {
+    throw new StripeMappingError(
+      "This export stopped because the adapter cannot apply a Stripe pretax credit. " +
+      "The total could be wrong. Use a billing tool that includes the credit and check the total against Stripe.",
+    );
+  }
+}
+
+function checkAdjustments(
+  document: ShippingFields & { lines: { data: StripeInvoiceLine[] } },
+  credits: PretaxCredit[] | null | undefined,
+) {
+  const shipping = document.shipping_cost;
+  if ([document.amount_shipping, shipping?.amount_subtotal, shipping?.amount_tax, shipping?.amount_total]
+    .some(amount => amount != null && amount !== 0)) {
+    throw new StripeMappingError(
+      "This export stopped because the adapter would omit a separate Stripe shipping charge. " +
+      "Use a billing tool that includes shipping and check the total against Stripe.",
+    );
+  }
+  let discounts = 0;
+  for (const line of document.lines.data) {
+    const discount = (line.discount_amounts ?? []).reduce((sum, d) => sum + d.amount, 0);
+    checkCredits(line.pretax_credit_amounts, discount);
+    discounts += discount;
+  }
+  checkCredits(credits, discounts);
+}
+
 // --- the mappings -------------------------------------------------------------
 
 export function stripeInvoiceToInput(invoice: StripeInvoice, opts: StripeMappingOptions): StripeMappingResult {
@@ -487,6 +538,7 @@ export function stripeInvoiceToInput(invoice: StripeInvoice, opts: StripeMapping
   }
 
   const isoDate = billingCalendar(opts.timeZone);
+  checkAdjustments(invoice, invoice.total_pretax_credit_amounts);
   const buyer = buyerFrom(invoice);
   const money = moneyFor(invoice.currency);
   const lines = invoice.lines.data.map((line, i) => mapLine(line, i + 1, opts, money, isoDate));
@@ -580,6 +632,7 @@ export function stripeCreditNoteToInput(
     throw new StripeMappingError(`This credit note has status "${note.status}". Retrieve an issued Stripe credit note and retry.`);
   }
   const isoDate = billingCalendar(opts.timeZone);
+  checkAdjustments(note, note.pretax_credit_amounts);
   const original = typeof note.invoice === "string" ? opts.originalInvoice : note.invoice ?? opts.originalInvoice;
   let preceding = opts.precedingInvoice;
   if (original) {
