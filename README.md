@@ -8,17 +8,26 @@ Confirm the buyer’s requirements and supply any missing seller, payment or buy
 
 [Try free examples](https://attestwire.com/start?via=stripe) · [Compare validator results](https://attestwire.com/validator-benchmark?via=stripe)
 
-## What changed in 0.3.1
+## Check a fictional invoice first
 
-Version 0.3.1 stops an export if Stripe lists a separate shipping charge or a pretax credit the adapter cannot apply. Earlier versions could leave out shipping or overstate the amount due after a credit. Check affected invoices and credit notes against Stripe before sending. Use a billing tool that includes those amounts. Ordinary line discounts and free shipping still work.
+See whether the XML asks for the right amount. Run these commands in a Node.js project with Node 20 or later. You do not need Stripe credentials. After installation, the example runs locally and sends nothing.
 
-## Install
-
-```bash
-npm install @attestwire/stripe-einvoice stripe @attestwire/en16931
+```sh
+npm install @attestwire/stripe-einvoice
+node node_modules/@attestwire/stripe-einvoice/examples/check.mjs
 ```
 
-Use Node.js 20 or later for these examples. They use the Stripe SDK on your server. Set `STRIPE_SECRET_KEY` there and start with a test key. If you already have the Stripe data as JSON, the adapter also works without the Stripe SDK.
+You should see **Example passed**. The example checks a €100 service plus €19 VAT. Both the total and the unpaid balance should be €119. Open [the example](examples/check.mjs) to see the Stripe fields and the two amounts it checks.
+
+## Use your own data
+
+If you have the complete Stripe record as JSON, call `stripeInvoiceToXml` with your own seller, payment and buyer information. To fetch a record from Stripe, install the SDK and the engine for the examples below. Set `STRIPE_SECRET_KEY` on your server. Use a test key first.
+
+```sh
+npm install stripe @attestwire/en16931
+```
+
+**Upgrading to 0.4.0?** The exporter stops if Stripe’s payment or credit figures disagree. Refresh the invoice and credit notes from Stripe, then check the balance before you retry.  Recheck earlier exports that include separate shipping, pretax credits, UGX or ISK amounts. Compare the total, payments and balance with Stripe before sending. Earlier versions could omit charges or show the wrong amount. Version 0.3.1 began stopping exports with separate shipping charges or unsupported pretax credits. Free shipping and ordinary line discounts still work.
 
 ## Export an invoice
 
@@ -43,16 +52,18 @@ async function ratesFor(lines: Array<Stripe.InvoiceLineItem | Stripe.CreditNoteL
 export async function exportInvoice(invoiceId: string) {
   const invoice = await stripe.invoices.retrieve(invoiceId);
 
-  // Fetch every page so the export includes every line.
-  const lines = [];
-  for await (const line of stripe.invoices.listLineItems(invoiceId, { limit: 100 })) lines.push(line);
+  // Use a complete embedded list. Otherwise fetch every page, starting at the first.
+  const lines = invoice.lines.has_more === false ? invoice.lines.data : [];
+  if (invoice.lines.has_more !== false) {
+    for await (const line of stripe.invoices.listLineItems(invoiceId, { limit: 100 })) lines.push(line);
+  }
 
   const taxRates = await ratesFor(lines);
 
   // Validates first (validateInput), then generates. Throws with every rule,
   // business term and fix if the invoice does not satisfy the profile.
   const { input, xml, notes } = stripeInvoiceToXml(
-    { ...invoice, lines: { data: lines, has_more: false } },
+    { ...invoice, lines: { ...invoice.lines, data: lines, has_more: false } },
     {
       timeZone: "Europe/Paris",
       seller: {
@@ -78,6 +89,10 @@ export async function exportInvoice(invoiceId: string) {
 
 ### From a webhook
 
+Use your existing webhook handler with the raw request body, endpoint secret and mapping options. Keep the original finalized event. Fetching the invoice again can return a newer balance. If details are missing, reconcile the complete record with that event before you export it.
+
+Implement `enqueueOnce` in your own durable queue. Use the event ID to prevent retries from creating duplicate jobs. Acknowledge delivery only after saving the event. In your worker, supply the mapping options and implement `saveForReviewOnce` with the same ID. Hold failed jobs for correction and review any notes before sending.
+
 ```ts
 import { invoiceFinalizedEventToXml } from "@attestwire/stripe-einvoice";
 
@@ -85,11 +100,15 @@ app.post("/webhooks/stripe", async (req, res) => {
   const event = stripe.webhooks.constructEvent(req.rawBody, req.headers["stripe-signature"], endpointSecret);
   if (event.type !== "invoice.finalized") return res.sendStatus(200);
 
-  // Use exportInvoice(event.data.object.id) above if lines or tax rates are missing.
-  const { xml, profile } = invoiceFinalizedEventToXml(event, options);
-  // ... store xml, attach to the invoice record, send to the buyer, etc.
+  await enqueueOnce(event.id, event);
   res.sendStatus(200);
 });
+
+// Run this separately in your queue worker.
+async function processInvoice(event, options) {
+  const { xml, profile, notes } = invoiceFinalizedEventToXml(event, options);
+  await saveForReviewOnce(event.id, { xml, profile, notes });
+}
 ```
 
 `invoiceFinalizedEventToXml` and `stripeInvoiceToXml` run **only** the local
@@ -152,22 +171,32 @@ cross-checked against the lines' own categories, and a mismatch — Stripe
 recorded the customer as reverse-charge but no line came out AE — is
 returned as a `note`, not silently dropped.
 
+## Check the balance before sending
+
+A payment, a credit note and an amount carried to the next bill affect the balance differently. If a credit note reduced the original amount before payment, use the original `invoice.finalized` snapshot and export the credit note separately. For an overpayment or a balance carried forward, review the customer balance in Stripe. Use a billing tool that shows the separate adjustment.
+
+Stripe can round tax by line while the invoice standard rounds by tax rate. When the source amounts reconcile, the adapter can record a rounding adjustment (BT-114) to preserve the balance. Review the note and compare the adjusted amount due with Stripe. Unexplained differences stop the export.
+
+If a manual rate has `taxability_reason: "not_available"`, confirm the VAT category first. Only for a verified positive standard VAT rate, supply its exact ID as `verifiedStandardVatRateIds: ["txr_replace_with_your_verified_id"]` and its percentage in `taxRates`. A percentage alone cannot tell you which category applies.
+
 ## What it refuses, and why
 
 `stripeInvoiceToInput` / `stripeCreditNoteToInput` throw `StripeMappingError`
 with the reason when:
 
 - **Stripe lists shipping separately and charges for it.** The XML would omit that charge.
-- **A pretax credit is unsupported or a discount differs from the line discounts.** The XML could show the wrong total. See [what changed in 0.3.1](#what-changed-in-031).
+- **A pretax credit is unsupported or a discount differs from the line discounts.** The XML could show the wrong total. Compare each discount with Stripe.
 - **the currency has three decimals** (BHD, JOD, KWD, OMR, TND). EN 16931
   amounts have two, and this package won't round money. Zero-decimal
-  currencies such as JPY are read in whole units.
+  currencies such as JPY are read in whole units. Stripe represents UGX and ISK in hundredths. For example, 10000 represents 100 UGX.
 - **the amount due includes a previous debt.** EN 16931 has nowhere to carry
   a balance from another invoice.
 - **the invoice or credit note is a draft / has no number.**
+- **A line belongs to another document, currency or Stripe mode.** Equal totals can hide a mix-up. Fetch every page again with the same document ID in the same Stripe mode.
+- **A taxable line has a conflicting tax type or percentage.** Check the rate in Stripe. Sales tax cannot be exported as VAT.
 - **a line has no tax information.** Every EN 16931 line needs a VAT category,
   zero-rated and reverse-charge lines included. Use Stripe Tax or tax rates.
-- **a line has two taxes.** An EN 16931 line carries one rate. Split the item.
+- **A line has multiple nonzero taxes or a manual rate with other tax entries.** Check each tax in Stripe and split the item if it needs more than one VAT rate.
 - **a taxability reason has no single category**, such as `not_collecting`,
   `portion_*` or `proportionally_rated`.
 - **the invoice has more lines than are embedded.** Fetch them all with
@@ -185,10 +214,19 @@ import { generateXRechnungUBL, validateInput } from "@attestwire/en16931";
 
 export async function exportCredit(id: string, options: StripeMappingOptions) {
   const note = await stripe.creditNotes.retrieve(id, { expand: ["invoice"] });
-  const lines = [];
-  for await (const line of stripe.creditNotes.listLineItems(id, { limit: 100 })) lines.push(line);
+  const invoice = note.invoice;
+  if (!invoice || typeof invoice === "string") throw new Error("Expand the original invoice to check the credited items.");
+  const lines = note.lines.has_more === false ? note.lines.data : [];
+  if (note.lines.has_more !== false) {
+    for await (const line of stripe.creditNotes.listLineItems(id, { limit: 100 })) lines.push(line);
+  }
+  if (invoice.lines.has_more && lines.some(line => line.invoice_line_item != null)) {
+    const data: Stripe.InvoiceLineItem[] = [];
+    for await (const line of stripe.invoices.listLineItems(invoice.id, { limit: 100 })) data.push(line);
+    invoice.lines = { ...invoice.lines, data, has_more: false };
+  }
   const { input, notes } = stripeCreditNoteToInput(
-    { ...note, lines: { data: lines } },
+    { ...note, lines: { ...note.lines, data: lines, has_more: false } },
     { ...options, profile: "xrechnung-ubl", taxRates: await ratesFor(lines) },
   );
   const result = validateInput(input);

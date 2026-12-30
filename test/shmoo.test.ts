@@ -66,8 +66,9 @@ for (const profile of ["xrechnung-ubl", "facturx-en16931"] as const) {
                 expect(notes.length, label).toBe(expected === total ? 0 : 1);
                 const totals = computeTotals(parsed);
                 expect(totals.taxInclusiveAmount, label).toBe(expected / 100);
-                expect(totals.paidAmount, label).toBe((remaining ? total - remaining : expected) / 100);
-                expect(totals.payableAmount, label).toBe(remaining ? (expected - total + remaining) / 100 : 0);
+                expect(totals.paidAmount, label).toBe((total - remaining) / 100);
+                expect(totals.roundingAmount, label).toBe((total - expected) / 100);
+                expect(totals.payableAmount, label).toBe(remaining / 100);
               }
             }
           }

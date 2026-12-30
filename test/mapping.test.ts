@@ -195,9 +195,15 @@ describe("stripeInvoiceToInput", () => {
   });
 
   it("returns a note when Stripe's total and the EN 16931 total disagree", () => {
-    const { notes } = stripeInvoiceToInput(stripeInvoice(exclusiveLines, { total: 11835 }), OPTS);
+    // Two lines with half-cent VAT round up individually. Their combined VAT
+    // rounds only once, so Stripe collects one cent more than the XML gross.
+    const lines = ["il_a", "il_b"].map(id => ({
+      id, amount: 50, taxes: [{ amount: 10, tax_behavior: "exclusive",
+        taxability_reason: "standard_rated", taxable_amount: 50, tax_rate_details: rate("txr_de19", 19) }],
+    }));
+    const { notes } = stripeInvoiceToInput(stripeInvoice(lines, { total: 120 }), OPTS);
     expect(notes).toHaveLength(1);
-    expect(notes[0]).toMatch(/118\.35 but the EN 16931 total is 118\.34/);
+    expect(notes[0]).toMatch(/1\.20 but the EN 16931 total is 1\.19/);
   });
 
   it("leaves missing customer data for the validator to name, rather than inventing it", () => {

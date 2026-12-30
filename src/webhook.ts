@@ -22,6 +22,7 @@ import { StripeMappingError, stripeInvoiceToInput, type StripeInvoice, type Stri
 /** The subset of a Stripe `Event` this reads: `{ type, data: { object } }`. */
 export interface StripeInvoiceFinalizedEvent {
   type: string;
+  livemode?: boolean;
   data: { object: StripeInvoice };
 }
 
@@ -55,7 +56,14 @@ export function invoiceFinalizedEventToXml(
       `invoiceFinalizedEventToXml expects an "invoice.finalized" event, got "${event.type}".`,
     );
   }
-  return stripeInvoiceToXml(event.data.object, opts);
+  const invoice = event.data.object;
+  if (event.livemode !== undefined && invoice.livemode !== undefined && event.livemode !== invoice.livemode) {
+    throw new StripeMappingError("The event and invoice use different Stripe modes. Retrieve the original event and check whether you used test or live mode.");
+  }
+  // Some invoice snapshots omit the mode. Still check every fetched line against the event.
+  const source = invoice.livemode === undefined && event.livemode !== undefined
+    ? { ...invoice, livemode: event.livemode } : invoice;
+  return stripeInvoiceToXml(source, opts);
 }
 
 /**

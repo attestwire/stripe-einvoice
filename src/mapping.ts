@@ -34,10 +34,9 @@
  *    BR-10, BR-DE-8…) instead of this file substituting a placeholder that
  *    passes.
  * 4. Stripe's own total is compared with the total the engine computes, and a
- *    difference is returned as a note. Expect one now and then: Stripe rounds
- *    VAT per line, EN 16931 once per rate, so an invoice with several lines
- *    at one rate can differ by a cent or two. The document states the
- *    EN 16931 figure, which is the one a tax authority recomputes.
+ *    difference is accepted only after the source lines and taxes reconcile.
+ *    BT-114 discloses VAT rounding so the original payments and amount due
+ *    survive generation. Unexplained differences stop the export.
  * 5. A Stripe credit note (a separate object from an invoice) maps through the
  *    same line logic, with `invoiceTypeCode: "381"` and amounts stated
  *    positively. The buyer snapshot comes from the original invoice.
@@ -79,6 +78,7 @@ export interface StripeAddress {
 
 export interface StripeTaxRate {
   id: string;
+  tax_type?: string | null;
   percentage: number;
 }
 
@@ -106,6 +106,12 @@ interface ShippingFields {
 }
 
 export interface StripeInvoiceLine {
+  object?: string;
+  livemode?: boolean;
+  invoice?: string | null;
+  currency?: string;
+  /** On a credit note this identifies the original item, unless the credit is custom. */
+  invoice_line_item?: string | null;
   pretax_credit_amounts?: PretaxCredit[] | null;
   id: string;
   description?: string | null;
@@ -113,6 +119,8 @@ export interface StripeInvoiceLine {
   quantity?: number | null;
   quantity_decimal?: StripeDecimal | null;
   pricing?: { unit_amount_decimal?: StripeDecimal | null } | null;
+  /** Credit-note lines also provide an aggregate discount. */
+  discount_amount?: number;
   discount_amounts?: { amount: number }[] | null;
   taxes?: StripeLineTax[] | null;
   tax_rates?: StripeTaxRate[] | null;
@@ -122,6 +130,15 @@ export interface StripeInvoiceLine {
 type StripeCustomerRef = string | { id: string } | null;
 
 export interface StripeInvoice extends ShippingFields {
+  object?: string;
+  livemode?: boolean;
+  status?: string | null;
+  amount_due?: number;
+  amount_paid?: number;
+  starting_balance?: number;
+  ending_balance?: number | null;
+  pre_payment_credit_notes_amount?: number;
+  amount_overpaid?: number;
   total_pretax_credit_amounts?: PretaxCredit[] | null;
   customer?: StripeCustomerRef;
   effective_at?: number | null;
@@ -144,7 +161,7 @@ export interface StripeInvoice extends ShippingFields {
    * only to raise a note if the two disagree (see `notes`).
    */
   customer_tax_exempt?: string | null;
-  lines: { data: StripeInvoiceLine[]; has_more?: boolean };
+  lines: { data: StripeInvoiceLine[]; has_more?: boolean; total_count?: number | null };
   total: number;
   /** What is still owed. Card payments, customer balance and credits have been taken off. */
   amount_remaining: number;
@@ -156,6 +173,12 @@ export type StripeCreditNoteLine = StripeInvoiceLine;
 
 /** A Stripe credit note: its own object, not an invoice with a negative amount. */
 export interface StripeCreditNote extends ShippingFields {
+  object?: string;
+  livemode?: boolean;
+  /** Native Stripe totals. Older snapshots may omit the payment split entirely. */
+  amount?: number;
+  pre_payment_amount?: number;
+  post_payment_amount?: number;
   pretax_credit_amounts?: PretaxCredit[] | null;
   id: string;
   number: string | null;
@@ -172,7 +195,7 @@ export interface StripeCreditNote extends ShippingFields {
   customer_email?: string | null;
   customer_address?: StripeAddress | null;
   customer_tax_ids?: { type: string; value: string | null }[] | null;
-  lines: { data: StripeCreditNoteLine[]; has_more?: boolean };
+  lines: { data: StripeCreditNoteLine[]; has_more?: boolean; total_count?: number | null };
   total: number;
   metadata?: Record<string, string> | null;
 }
@@ -196,6 +219,12 @@ export interface StripeMappingOptions {
   buyerReference?: string;
   /** Tax rates by ID. Stripe can send a rate ID without the percentage. */
   taxRates?: Record<string, StripeTaxRate>;
+  /**
+   * Only for a single manual Stripe tax with taxability_reason "not_available".
+   * List a rate ID only after confirming that the tax is positive standard VAT
+   * (category S). A positive percentage alone does not establish VAT.
+   */
+  verifiedStandardVatRateIds?: readonly string[];
   /** BT-120 per category. Category E has no default, so an exempt line needs one (BR-E-10). */
   vatExemptionReasons?: Partial<Record<VatCategory, string>>;
   /** BT-130 for every line. Default `C62` ("one"). */
@@ -228,21 +257,44 @@ export class StripeMappingError extends Error {
 
 // --- helpers -----------------------------------------------------------------
 
+// Intl setup is expensive on backfills. Retain up to eight zones and no
+// invoice data. Bind the returned function to its own formatter so a later
+// call for a different merchant cannot change its time zone.
+const formatters = new Map<string, Intl.DateTimeFormat>();
 function billingCalendar(timeZone = "UTC") {
   let formatter: Intl.DateTimeFormat;
   try {
-    formatter = new Intl.DateTimeFormat("en-US", {
-      timeZone, year: "numeric", month: "2-digit", day: "2-digit",
-    });
+    const cached = formatters.get(timeZone);
+    if (cached) {
+      formatter = cached;
+    } else {
+      formatter = new Intl.DateTimeFormat("en-US", {
+        timeZone, year: "numeric", month: "2-digit", day: "2-digit",
+      });
+      if (typeof timeZone === "string") {
+        if (formatters.size >= 8) formatters.delete(formatters.keys().next().value!);
+        formatters.set(timeZone, formatter);
+      }
+    }
   } catch {
     throw new StripeMappingError('Unknown billing time zone. Set options.timeZone to your Stripe billing zone, such as "Europe/Paris", then retry.');
   }
+  // Many subscription lines share the same two period boundaries. Keep
+  // this cache local to one conversion and bounded on long invoices.
+  const dates = new Map<number, string>();
   return (seconds: number) => {
-    if (!Number.isFinite(seconds) || Math.abs(seconds) > 8.64e12) {
+    if (!Number.isSafeInteger(seconds) || seconds < 0 || seconds > 253_402_300_799) {
       throw new StripeMappingError("Invalid Stripe date. Supply the original Unix timestamp in seconds and retry.");
     }
+    const previous = dates.get(seconds);
+    if (previous !== undefined) return previous;
     const parts = Object.fromEntries(formatter.formatToParts(seconds * 1000).map(p => [p.type, p.value]));
-    return [parts.year, parts.month, parts.day].join("-");
+    if (parts.year?.length !== 4) {
+      throw new StripeMappingError("Invalid Stripe date. Supply the original Unix timestamp in seconds and retry.");
+    }
+    const formatted = [parts.year, parts.month, parts.day].join("-");
+    if (dates.size < 8) dates.set(seconds, formatted);
+    return formatted;
   };
 }
 
@@ -255,10 +307,11 @@ const text = (s: string | null | undefined) => (typeof s === "string" ? s.trim()
 /**
  * Stripe states money in the currency's minor unit: cents for EUR, but whole
  * yen for JPY. From Stripe's list of zero-decimal currencies.
- * https://docs.stripe.com/currencies#zero-decimal
+ * Stripe still transmits ISK and UGX in hundredths for compatibility.
+ * https://docs.stripe.com/currencies#special-cases
  */
 const ZERO_DECIMAL = new Set(
-  "BIF CLP DJF GNF JPY KMF KRW MGA PYG RWF UGX VND VUV XAF XOF XPF".split(" "),
+  "BIF CLP DJF GNF JPY KMF KRW MGA PYG RWF VND VUV XAF XOF XPF".split(" "),
 );
 /** Three-decimal currencies. EN 16931 amounts have at most two decimals (BR-DEC-*). */
 const THREE_DECIMAL = new Set("BHD JOD KWD OMR TND".split(" "));
@@ -381,10 +434,19 @@ const CATEGORY_BY_REASON: Record<string, VatCategory> = {
   not_subject_to_tax: "O",
 };
 
+type LineOptions = Pick<StripeMappingOptions, "taxRates" | "verifiedStandardVatRateIds" | "unitCode">;
+
+function confirmedManualVat(opts: LineOptions, id: string | undefined): boolean {
+  const ids = opts.verifiedStandardVatRateIds;
+  return !!id && /^txr_[A-Za-z0-9_]+$/.test(id) &&
+    Object.hasOwn(opts, "verifiedStandardVatRateIds") && Array.isArray(ids) &&
+    ids.some((value, index) => Object.hasOwn(ids, index) && value === id);
+}
+
 function lineTax(
   line: StripeInvoiceLine,
   n: number,
-  taxRates: StripeMappingOptions["taxRates"],
+  opts: LineOptions,
 ): { tax: StripeLineTax; category: VatCategory; rate: number } {
   const taxes = line.taxes ?? [];
   if (taxes.length === 0) {
@@ -401,7 +463,19 @@ function lineTax(
     );
   }
   const tax = charged[0] ?? taxes[0]!;
-  const category = CATEGORY_BY_REASON[tax.taxability_reason];
+  const ref = tax.tax_rate_details?.tax_rate;
+  const id = typeof ref === "string" ? ref : ref?.id;
+  const manual = tax.taxability_reason === "not_available";
+  if (manual && (taxes.length !== 1 || !Object.hasOwn(tax, "taxability_reason") ||
+      !confirmedManualVat(opts, id))) {
+    throw new StripeMappingError(
+      `Stripe did not identify the tax category on line ${n}. A percentage alone cannot confirm VAT. ` +
+      "Only if the line has one tax and you have confirmed standard VAT, add its Stripe rate ID to options.verifiedStandardVatRateIds. " +
+      "Otherwise, check the tax setup in Stripe before exporting.",
+    );
+  }
+  const category = manual ? "S" :
+    Object.hasOwn(CATEGORY_BY_REASON, tax.taxability_reason) ? CATEGORY_BY_REASON[tax.taxability_reason] : undefined;
   if (!category) {
     throw new StripeMappingError(
       `Line ${n} (${line.id}) has taxability_reason "${tax.taxability_reason}", which has no single ` +
@@ -410,12 +484,25 @@ function lineTax(
   }
   if (category !== "S") return { tax, category, rate: 0 };
 
-  const ref = tax.tax_rate_details?.tax_rate;
-  const rateObject = typeof ref === "string" ? line.tax_rates?.find(r => r.id === ref) ?? taxRates?.[ref] : ref;
-  if (!rateObject || (typeof ref === "string" && rateObject.id !== ref) || !Number.isFinite(rateObject.percentage)) {
+  const supplied = id && Object.hasOwn(opts, "taxRates") && opts.taxRates && Object.hasOwn(opts.taxRates, id)
+    ? opts.taxRates[id] : undefined;
+  const rateObject = typeof ref === "string" ? line.tax_rates?.find(r => r.id === ref) ?? supplied : ref;
+  if (!rateObject || (typeof ref === "string" && rateObject.id !== ref) ||
+      !Number.isFinite(rateObject.percentage) || rateObject.percentage <= 0) {
     throw new StripeMappingError(
-      `Line ${n} (${line.id}) is taxed at rate ${String(ref)}, but its percentage is not on the invoice. ` +
+      `Line ${n} needs a valid positive VAT percentage for Stripe rate ${id ?? "(missing ID)"}. ` +
         "Use stripe.taxRates.retrieve(id) and pass the result in options.taxRates keyed by rate ID.",
+    );
+  }
+  const sameRate = (value: StripeTaxRate) =>
+    Object.hasOwn(value, "id") && value.id === id &&
+    Object.hasOwn(value, "percentage") && value.percentage === rateObject.percentage &&
+    (value.tax_type == null || value.tax_type === "vat");
+  if (!sameRate(rateObject) || (supplied && !sameRate(supplied)) ||
+      line.tax_rates?.some(value => value.id === id && !sameRate(value))) {
+    throw new StripeMappingError(
+      `The Stripe rate on line ${n} conflicts with the VAT details. ` +
+      "Check the tax type and percentage in Stripe before exporting.",
     );
   }
   return { tax, category, rate: rateObject.percentage };
@@ -424,21 +511,39 @@ function lineTax(
 function mapLine(
   line: StripeInvoiceLine,
   n: number,
-  opts: Pick<StripeMappingOptions, "taxRates" | "unitCode">,
+  opts: LineOptions,
   money: Money,
   isoDate: Calendar,
 ): InvoiceLine {
-  const { tax, category, rate } = lineTax(line, n, opts.taxRates);
-  const units = Number(String(line.quantity_decimal ?? line.quantity ?? 1));
+  const { tax, category, rate } = lineTax(line, n, opts);
+  const quantityText = String(line.quantity_decimal ?? line.quantity ?? 1);
+  const units = Number(quantityText);
   const signedAmount = tax.tax_behavior === "inclusive" ? tax.taxable_amount : line.amount;
-  if (!Number.isFinite(units) || units < 0 || (units === 0 && signedAmount !== 0)) {
+  if (!/^\d+(?:\.\d+)?$/.test(quantityText) || !Number.isFinite(units) || units < 0 || (units === 0 && signedAmount !== 0)) {
     throw new StripeMappingError(`Line ${n} has an invalid quantity. Check the original Stripe quantity and amount before retrying.`);
   }
   // BR-27 requires a nonnegative unit price. Stripe gives a positive quantity
   // for unused subscription time and carries the sign on the line amount.
   const quantity = signedAmount != null && signedAmount < 0 ? -units : units;
-  const discountCents = (line.discount_amounts ?? []).reduce((sum, d) => sum + d.amount, 0);
+  const discountCents = lineDiscount(line);
+  const inclusive = tax.tax_behavior === "inclusive";
+  const net = line.amount - discountCents - (inclusive ? tax.amount : 0);
+  const exactTax = net * rate / 100;
+  // Stripe sometimes apportions a one-unit tax remainder between lines.
+  // Require the correct tax base and rate even when opposite errors cancel.
+  if ((!inclusive && tax.tax_behavior !== "exclusive") ||
+      (inclusive && tax.taxable_amount == null) ||
+      (tax.taxable_amount != null && tax.taxable_amount !== net) ||
+      (category !== "S" && tax.amount !== 0) ||
+      (tax.amount !== Math.floor(exactTax + 1e-8) && tax.amount !== Math.ceil(exactTax - 1e-8))) {
+    throw new StripeMappingError(
+      `Line ${n} has inconsistent tax details. Check the price, discounts and tax rate on the original Stripe line before exporting again.`,
+    );
+  }
 
+  if (line.period && line.period.start > line.period.end) {
+    throw new StripeMappingError(`Line ${n} ends before it starts. Check the service dates in Stripe before retrying.`);
+  }
   const base: InvoiceLine = {
     id: String(n),
     description: text(line.description) || line.id,
@@ -463,12 +568,9 @@ function mapLine(
     // Stripe's price includes the tax, and EN 16931's BT-146 is net. The one
     // net figure Stripe states is taxable_amount: the line after discounts and
     // before tax. Divide that, not the gross price.
-    if (tax.taxable_amount === null) {
-      throw new StripeMappingError(`Line ${n} (${line.id}) is tax-inclusive but has no taxable_amount.`);
-    }
     return {
       ...base,
-      ...priced(base, quantity, tax.taxable_amount, null, money),
+      ...priced(base, quantity, net, null, money),
       note: discountCents
         ? `Net of a discount of ${money.format(money.amount(discountCents))} (tax-inclusive price).`
         : undefined,
@@ -490,9 +592,11 @@ function mapLine(
 // Stripe reports discounts twice. A discount is already mapped through
 // discount_amounts. A grant or a new credit type cannot be assumed to be one.
 function checkCredits(credits: PretaxCredit[] | null | undefined, discount: number) {
-  if (!credits?.length) return;
-  if (credits.some(c => c.amount !== 0 && c.type !== "discount") ||
-      credits.reduce((sum, c) => sum + c.amount, 0) !== discount) {
+  if (credits == null) return;
+  if (!Array.isArray(credits) ||
+      credits.some(c => !Number.isSafeInteger(c?.amount) || c.amount < 0 || (c.amount !== 0 && c.type !== "discount")) ||
+      (credits.length > 0 &&
+      credits.reduce((sum, c) => sum + c.amount, 0) !== discount)) {
     throw new StripeMappingError(
       "This export stopped because the adapter cannot apply a Stripe pretax credit. " +
       "The total could be wrong. Use a billing tool that includes the credit and check the total against Stripe.",
@@ -500,10 +604,71 @@ function checkCredits(credits: PretaxCredit[] | null | undefined, discount: numb
   }
 }
 
+function lineDiscount(line: StripeInvoiceLine) {
+  if (!line.discount_amounts?.length) return line.discount_amount ?? 0;
+  return line.discount_amounts.reduce((sum, d) => sum + d.amount, 0);
+}
+
+function checkSource(document: StripeInvoice | StripeCreditNote) {
+  if (!Array.isArray(document?.lines?.data) || !document.lines.data.length ||
+      !/^[a-z]{3}$/i.test(text(document.currency)) || !Number.isSafeInteger(document.total)) {
+    throw new StripeMappingError("The Stripe record is incomplete. Retrieve the full document with all lines, currency and total, then retry.");
+  }
+}
+
+function incomplete(lines: StripeInvoice["lines"]) {
+  return lines.has_more || (lines.total_count != null && lines.total_count !== lines.data.length);
+}
+
+function checkFinalized(invoice: StripeInvoice) {
+  if (invoice.status !== undefined && invoice.status !== "open" &&
+      invoice.status !== "paid" && invoice.status !== "uncollectible") {
+    throw new StripeMappingError(
+      "This invoice cannot be exported in its current state. Retrieve the finalized invoice in Stripe and check that it has not been voided.",
+    );
+  }
+}
+
+// Verify item identity without applying the original invoice's adjustments to a credit.
+function checkPages(
+  document: StripeInvoice | StripeCreditNote,
+  kind: "invoice" | "credit_note",
+  expectedLive?: boolean,
+) {
+  if (document.object !== undefined && document.object !== kind) {
+    throw new StripeMappingError("This Stripe object does not match the requested export. Retrieve the invoice or credit note by its own ID and retry.");
+  }
+  const lineKind = kind === "invoice" ? "line_item" : "credit_note_line_item";
+  const ids = new Set<string>();
+  let live = document.livemode ?? expectedLive;
+  for (const line of document.lines.data) {
+    if (!text(line?.id) || (line.taxes != null && !Array.isArray(line.taxes)) ||
+        (line.discount_amounts != null && !Array.isArray(line.discount_amounts))) {
+      throw new StripeMappingError("A Stripe line is incomplete. Retrieve the original lines with their IDs, taxes and discounts before retrying.");
+    }
+    live ??= line.livemode;
+    if ((line.object !== undefined && line.object !== lineKind) ||
+        (line.livemode !== undefined && line.livemode !== live) ||
+        (line.currency !== undefined && text(line.currency).toUpperCase() !== document.currency.toUpperCase()) ||
+        (kind === "invoice" && line.invoice != null && line.invoice !== document.id)) {
+      throw new StripeMappingError(
+        "A Stripe line does not match this document. Fetch every page again using the same document ID, currency and test or live mode.",
+      );
+    }
+    if (ids.has(line.id)) {
+      throw new StripeMappingError("A Stripe line appears twice. Fetch all pages again and include each line ID once.");
+    }
+    ids.add(line.id);
+  }
+  return { ids, live };
+}
+
 function checkAdjustments(
-  document: ShippingFields & { lines: { data: StripeInvoiceLine[] } },
+  document: StripeInvoice | StripeCreditNote,
+  kind: "invoice" | "credit_note",
   credits: PretaxCredit[] | null | undefined,
 ) {
+  const { live } = checkPages(document, kind);
   const shipping = document.shipping_cost;
   if ([document.amount_shipping, shipping?.amount_subtotal, shipping?.amount_tax, shipping?.amount_total]
     .some(amount => amount != null && amount !== 0)) {
@@ -513,54 +678,133 @@ function checkAdjustments(
     );
   }
   let discounts = 0;
+  let gross = 0;
   for (const line of document.lines.data) {
-    const discount = (line.discount_amounts ?? []).reduce((sum, d) => sum + d.amount, 0);
+    if (!Number.isSafeInteger(line.amount) ||
+        line.discount_amounts?.some(d => !Number.isSafeInteger(d?.amount) || d.amount < 0) ||
+        line.taxes?.some(t => !Number.isSafeInteger(t?.amount))) {
+      throw new StripeMappingError("A line amount, discount or tax is missing or invalid. Use the original integer amounts from Stripe.");
+    }
+    const discount = lineDiscount(line);
+    if (!Number.isSafeInteger(discount) || discount < 0 ||
+        (line.discount_amount !== undefined && line.discount_amount !== discount)) {
+      throw new StripeMappingError("The Stripe line discount is invalid or differs from its details. Retrieve all discounts and check the credited amount before retrying.");
+    }
     checkCredits(line.pretax_credit_amounts, discount);
     discounts += discount;
+    gross += line.amount - discount;
+    for (const tax of line.taxes ?? []) {
+      if (tax.tax_behavior === "exclusive") gross += tax.amount;
+    }
   }
   checkCredits(credits, discounts);
+  return { gross, live };
 }
 
-// --- the mappings -------------------------------------------------------------
-
-export function stripeInvoiceToInput(invoice: StripeInvoice, opts: StripeMappingOptions): StripeMappingResult {
-  if (!invoice.number) {
+// A difference between source and computed gross must come entirely from
+// VAT rounding. Preserve actual settlements in BT-113 and disclose BT-114.
+function reconcile(input: InvoiceInput, gross: number, total: number, money: Money): string[] {
+  if (total !== gross) {
     throw new StripeMappingError(
-      `Stripe invoice ${invoice.id} has no number: it is still a draft. Finalize it first; ` +
-        "an invoice number (BT-1) is assigned at finalization.",
+      "The Stripe total differs from the lines after discounts and tax. Fetch all lines again and compare the total with Stripe before sending.",
     );
   }
-  if (invoice.lines.has_more) {
-    throw new StripeMappingError(
-      `Stripe invoice ${invoice.id} has more lines than the invoice object embeds. Fetch them all with ` +
-        "stripe.invoices.listLineItems() and pass { ...invoice, lines: { data: allLines } }.",
-    );
+  let computed: number;
+  try {
+    computed = computeTotals(input).taxInclusiveAmount;
+  } catch {
+    // validateInput identifies the specific field that prevented calculation.
+    return [];
   }
+  const stated = money.amount(total);
+  const difference = Math.round(stated * 100) - Math.round(computed * 100);
+  if (!difference) return [];
+  input.roundingAmount = difference / 100;
+  return [
+    `Stripe's total for ${input.invoiceNumber} is ${money.format(stated)} but the EN 16931 total is ${money.format(computed)}. ` +
+    `The XML includes a VAT rounding adjustment of ${money.format(input.roundingAmount)} ${input.currency}. ` +
+    (input.invoiceTypeCode === "381"
+      ? "Check the credit amount against Stripe before sending."
+      : "Check the remaining balance against Stripe before sending."),
+  ];
+}
 
-  const isoDate = billingCalendar(opts.timeZone);
-  checkAdjustments(invoice, invoice.total_pretax_credit_amounts);
-  const buyer = buyerFrom(invoice);
-  const money = moneyFor(invoice.currency);
-  const lines = invoice.lines.data.map((line, i) => mapLine(line, i + 1, opts, money, isoDate));
-
-  // BT-113: everything already settled, however it was settled (card, the
-  // customer's credit balance, a pre-payment credit note). Stripe's
-  // amount_remaining is what is still owed after all of them.
-  const settled = invoice.total - invoice.amount_remaining;
-  if (invoice.total < 0 && invoice.amount_remaining === 0) {
+// Stripe can mark a record paid when a charge is deferred or a credit
+// note cancels a balance. Neither case is a payment against this invoice.
+function settledAmount(invoice: StripeInvoice) {
+  const {
+    total, amount_due: due, amount_paid: paid, amount_remaining: remaining,
+    starting_balance: start, ending_balance: end,
+  } = invoice;
+  if (total < 0) {
     throw new StripeMappingError(
       "The invoice has a net credit. Check the customer balance in Stripe before exporting. " +
       "If Stripe issued a separate credit note, use stripeCreditNoteToInput with that note.",
     );
   }
-  if (settled < 0) {
+  if (invoice.amount_overpaid !== undefined && invoice.amount_overpaid !== 0) {
+    throw new StripeMappingError("This invoice has an overpayment. Check the customer balance in Stripe and use a billing tool that records the extra credit separately.");
+  }
+  if (invoice.pre_payment_credit_notes_amount !== undefined && invoice.pre_payment_credit_notes_amount !== 0) {
     throw new StripeMappingError(
-      `Stripe invoice ${invoice.number} asks for ${money.format(money.amount(invoice.amount_remaining))} but totals ` +
-        `${money.format(money.amount(invoice.total))}: the difference is a previous balance the customer owes. EN 16931 has ` +
-        "no place for a debt carried over from another invoice. Invoice it separately.",
+      "A credit note reduced this balance without a payment. Export the original invoice.finalized snapshot " +
+      "and use stripeCreditNoteToInput for each issued credit note.",
+    );
+  }
+  if (remaining > total || (due !== undefined && due > total)) {
+    throw new StripeMappingError(
+      "The amount due exceeds this invoice’s total. Check the previous balance in Stripe and record that debt separately.",
+    );
+  }
+  if ((end != null && end > 0 && end > (start ?? 0)) ||
+      (due !== undefined && due < total && start !== undefined && start >= 0)) {
+    throw new StripeMappingError(
+      "Stripe may have moved part of this amount to the next invoice. Check the customer balance in Stripe " +
+      "before exporting so the amount is not recorded as a payment.",
+    );
+  }
+  if (!Number.isSafeInteger(remaining) || remaining < 0 ||
+      (invoice.status === "paid" && remaining !== 0) ||
+      (due !== undefined && (!Number.isSafeInteger(due) || due < remaining)) ||
+      (paid !== undefined && (!Number.isSafeInteger(paid) || paid < 0 ||
+        paid > total - remaining || (due !== undefined && due - paid !== remaining))) ||
+      (start !== undefined && !Number.isSafeInteger(start)) ||
+      (end != null && !Number.isSafeInteger(end)) ||
+      (start !== undefined && end != null && due !== undefined && total + start - end !== due)) {
+    throw new StripeMappingError(
+      "The invoice balance is missing or inconsistent. Retrieve the latest invoice from Stripe " +
+      "and check amount_due, amount_paid and amount_remaining before retrying.",
+    );
+  }
+  return total - remaining;
+}
+
+// --- the mappings -------------------------------------------------------------
+
+export function stripeInvoiceToInput(invoice: StripeInvoice, opts: StripeMappingOptions): StripeMappingResult {
+  checkSource(invoice);
+  checkFinalized(invoice);
+  if (typeof invoice.number !== "string" || !invoice.number.trim()) {
+    throw new StripeMappingError(
+      `Stripe invoice ${invoice.id} has no number: it is still a draft. Finalize it first; ` +
+        "an invoice number (BT-1) is assigned at finalization.",
+    );
+  }
+  if (incomplete(invoice.lines)) {
+    throw new StripeMappingError(
+      `The line list for Stripe invoice ${invoice.id} is incomplete or inconsistent. ` +
+        "Fetch every page with stripe.invoices.listLineItems(invoice.id) and pass { ...invoice, lines: { data: allLines } }.",
     );
   }
 
+  const isoDate = billingCalendar(opts.timeZone);
+  const { gross } = checkAdjustments(invoice, "invoice", invoice.total_pretax_credit_amounts);
+  const buyer = buyerFrom(invoice);
+  const money = moneyFor(invoice.currency);
+
+  const settled = settledAmount(invoice);
+
+  const lines = invoice.lines.data.map((line, i) => mapLine(line, i + 1, opts, money, isoDate));
   const input: InvoiceInput = {
     profile: opts.profile ?? "xrechnung-ubl",
     invoiceNumber: invoice.number,
@@ -577,25 +821,7 @@ export function stripeInvoiceToInput(invoice: StripeInvoice, opts: StripeMapping
     vatExemptionReasons: opts.vatExemptionReasons,
   };
 
-  const notes: string[] = [];
-  try {
-    const computed = computeTotals(input).taxInclusiveAmount;
-    // Paid in full in Stripe means nothing is due, even when VAT rounding
-    // makes the EN 16931 total a cent away from what was charged: state the
-    // payment as the document's own total, so the amount due (BT-115) is 0.
-    if (invoice.amount_remaining === 0 && settled > 0) input.paidAmount = computed;
-    const stated = money.amount(invoice.total);
-    if (Math.abs(computed - stated) > 0.005) {
-      notes.push(
-        `Stripe's total for ${invoice.number} is ${money.format(stated)} but the EN 16931 total is ` +
-          `${money.format(computed)}. The document states the EN 16931 figure. A difference of a cent or ` +
-          "two is VAT rounding: Stripe rounds VAT per line and, on tax-inclusive prices, takes it out of " +
-          "the gross; EN 16931 computes it once per rate from the net. More than that is worth a look.",
-      );
-    }
-  } catch {
-    // An input computeTotals refuses is reported, with the rule, by validateInput.
-  }
+  const notes = reconcile(input, gross, invoice.total, money);
 
   // customer_tax_exempt is Stripe's account-level snapshot of the customer's
   // tax status; the category above came from each line's own
@@ -618,32 +844,76 @@ export function stripeCreditNoteToInput(
   note: StripeCreditNote,
   opts: StripeCreditNoteMappingOptions,
 ): StripeMappingResult {
-  if (!note.number) {
+  checkSource(note);
+  // Stripe applies a credit to the outstanding balance first. The rest
+  // can be a refund, customer credit or an out-of-band adjustment.
+  // Neither part on its own proves that a refund settled.
+  const { total, amount, pre_payment_amount: pre, post_payment_amount: post } = note;
+  if (total < 0) {
+    throw new StripeMappingError(
+      "A negative credit would reverse the adjustment. Retrieve the issued credit note from Stripe and retry with its original positive amounts.",
+    );
+  }
+  if ((amount !== undefined && amount !== total) ||
+      ((pre !== undefined || post !== undefined) &&
+        (pre === undefined || post === undefined || !Number.isSafeInteger(pre) ||
+          !Number.isSafeInteger(post) || pre < 0 || post < 0 || pre + post !== total))) {
+    throw new StripeMappingError(
+      "Check the credit amount before you export. Retrieve the issued credit note from Stripe. " +
+      "Both amount and total must equal pre_payment_amount plus post_payment_amount.",
+    );
+  }
+  if (typeof note.number !== "string" || !note.number.trim()) {
     throw new StripeMappingError(`Stripe credit note ${note.id} has no number.`);
   }
-  if (note.lines.has_more) {
+  if (incomplete(note.lines)) {
     throw new StripeMappingError(
-      `Stripe credit note ${note.id} has more lines than the object embeds. Fetch them all and pass ` +
-        "{ ...note, lines: { data: allLines } }.",
+      `The line list for Stripe credit note ${note.id} is incomplete or inconsistent. ` +
+        "Fetch every page with stripe.creditNotes.listLineItems(note.id) and pass { ...note, lines: { data: allLines } }.",
     );
   }
 
-  if (note.status && note.status !== "issued") {
-    throw new StripeMappingError(`This credit note has status "${note.status}". Retrieve an issued Stripe credit note and retry.`);
+  if (note.status !== undefined && note.status !== "issued") {
+    throw new StripeMappingError("We could not confirm that Stripe issued this credit note. Retrieve it from Stripe. Retry only if its status is issued and the credit has not been voided.");
   }
   const isoDate = billingCalendar(opts.timeZone);
-  checkAdjustments(note, note.pretax_credit_amounts);
+  const { gross, live } = checkAdjustments(note, "credit_note", note.pretax_credit_amounts);
   const original = typeof note.invoice === "string" ? opts.originalInvoice : note.invoice ?? opts.originalInvoice;
   let preceding = opts.precedingInvoice;
   if (original) {
+    checkFinalized(original);
     const id = typeof note.invoice === "string" ? note.invoice : note.invoice?.id;
     const customerId = (c: StripeCustomerRef | undefined) => typeof c === "string" ? c : c?.id;
     const customer = customerId(note.customer);
     if (!id || original.id !== id || !original.number?.trim() ||
+        (original.object !== undefined && original.object !== "invoice") ||
+        (original.livemode !== undefined && live !== undefined && original.livemode !== live) ||
         (opts.originalInvoice && opts.originalInvoice.id !== id) ||
         original.currency?.toUpperCase() !== note.currency.toUpperCase() ||
         (customer && customerId(original.customer) !== customer)) {
       throw new StripeMappingError("The original invoice is missing its number or does not match this credit note. Retrieve the credit note again with expand: ['invoice'] and check the buyer and currency.");
+    }
+    // Compare the original gross total, not the balance after a payment.
+    // Earlier credits and independent refunds need a separate ledger check.
+    if (!Number.isSafeInteger(original.total) || total > original.total) {
+      throw new StripeMappingError(
+        "We could not verify this credit against the original invoice total. " +
+        "Retrieve both records from Stripe. Check that the credit does not exceed the invoice total before retrying.",
+      );
+    }
+    // A custom credit need not identify a specific invoice line.
+    if (note.lines.data.some(line => line.invoice_line_item != null)) {
+      if (!Array.isArray(original.lines?.data) || incomplete(original.lines)) {
+        throw new StripeMappingError(
+          "To check which items this credit covers, fetch every page with stripe.invoices.listLineItems(invoice.id). Replace invoice.lines with { data: allLines }. Pass { ...note, invoice: invoice.id } and set options.originalInvoice to the complete invoice.",
+        );
+      }
+      const { ids } = checkPages(original, "invoice", live);
+      if (note.lines.data.some(line => line.invoice_line_item != null && !ids.has(line.invoice_line_item))) {
+        throw new StripeMappingError(
+          "A credited line does not match any item on the original invoice. Retrieve both records from Stripe and check which item you credited.",
+        );
+      }
     }
     const date = issueDate(original, isoDate);
     if (preceding && (preceding.invoiceNumber !== original.number || (preceding.issueDate && preceding.issueDate !== date))) {
@@ -674,20 +944,6 @@ export function stripeCreditNoteToInput(
     vatExemptionReasons: opts.vatExemptionReasons,
   };
 
-  const notes: string[] = [];
-  try {
-    const computed = computeTotals(input).taxInclusiveAmount;
-    const stated = money.amount(note.total);
-    if (Math.abs(computed - stated) > 0.005) {
-      notes.push(
-        `Stripe's total for credit note ${note.number} is ${money.format(stated)} but the EN 16931 total is ` +
-          `${money.format(computed)}. The document states the EN 16931 figure; see the VAT rounding note in ` +
-          "stripeInvoiceToInput for why the two can differ by a cent or two.",
-      );
-    }
-  } catch {
-    // Reported, with the rule, by validateInput.
-  }
-
+  const notes = reconcile(input, gross, note.total, money);
   return { input, notes };
 }
